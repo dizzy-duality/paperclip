@@ -2511,8 +2511,8 @@ export function toolAccessService(
       retainedMethodKey === method?.key &&
       (!remoteMcpConnector || (baseConfig.url === retainedConfig.url && genericAuthKind === retainedConnection.authKind)),
     );
-    // A dedicated agent's API key lives on its grant, not on the connection.
-    const [retainedAgentGrant] = canRetainCredentialMaterial && createsAgentGrantAtConnect && retainedConnection && dedicatedAgentId
+    // A dedicated agent's API key / PAT lives on its grant, not on the connection.
+    const [retainedAgentGrant] = canRetainCredentialMaterial && (createsAgentGrantAtConnect || requestedGrantKind === "agent") && retainedConnection && dedicatedAgentId
       ? await db
           .select({ credentialSecretRefs: connectionGrants.credentialSecretRefs })
           .from(connectionGrants)
@@ -2625,6 +2625,15 @@ export function toolAccessService(
           credentialFields.some((field) => field.configPath === ref.configPath),
         );
         if (tokenRef) credentialSecretRefs.push({ ...tokenRef, configPath: "oauth.access_token" });
+      } else {
+        // The token was retained (no new value): keep its managed-git path too.
+        const retainedTokenRef = retainedCredentialSecretRefs.find((ref) => ref.configPath === "oauth.access_token");
+        if (
+          retainedTokenRef &&
+          credentialSecretRefs.some((ref) => ref.secretId === retainedTokenRef.secretId) &&
+          !credentialSecretRefs.some((ref) => ref.configPath === "oauth.access_token")
+        )
+          credentialSecretRefs.push(retainedTokenRef);
       }
 
       if (!remoteUrlCredential?.secretUrl && canRetainCredentialMaterial && baseConfig.url === retainedConfig.url) {
@@ -2974,32 +2983,39 @@ export function toolAccessService(
               ),
             )
             .limit(1);
-          if (existingAgentGrant) {
-            await db
-              .update(connectionGrants)
-              .set({
-                credentialSecretRefs,
-                providerTenant: { ...(existingAgentGrant.providerTenant ?? {}), github: githubPatTenant },
-                status: "active",
-                revokedAt: null,
-                revokedByAgentId: null,
-                revokedByUserId: null,
-                updatedAt: new Date(),
-              })
-              .where(eq(connectionGrants.id, existingAgentGrant.id));
-          } else {
-            await db.insert(connectionGrants).values({
-              companyId,
-              connectionId: connectionRow.id,
-              kind: "agent",
-              subjectAgentId: dedicatedAgentId,
-              credentialSecretRefs,
-              providerTenant: { github: githubPatTenant },
-              status: "active",
-              isDefault: false,
-              createdByUserId: actor?.actorType === "user" ? (actor.actorId ?? null) : null,
-            });
-          }
+          const [changedAgentGrant] = existingAgentGrant
+            ? await db
+                .update(connectionGrants)
+                .set({
+                  credentialSecretRefs,
+                  providerTenant: { ...(existingAgentGrant.providerTenant ?? {}), github: githubPatTenant },
+                  status: "active",
+                  revokedAt: null,
+                  revokedByAgentId: null,
+                  revokedByUserId: null,
+                  updatedAt: new Date(),
+                })
+                .where(eq(connectionGrants.id, existingAgentGrant.id))
+                .returning()
+            : await db
+                .insert(connectionGrants)
+                .values({
+                  companyId,
+                  connectionId: connectionRow.id,
+                  kind: "agent",
+                  subjectAgentId: dedicatedAgentId,
+                  credentialSecretRefs,
+                  providerTenant: { github: githubPatTenant },
+                  status: "active",
+                  isDefault: false,
+                  createdByUserId: actor?.actorType === "user" ? (actor.actorId ?? null) : null,
+                })
+                .returning();
+          // On a reconnect, a later setup failure restores this grant (or
+          // removes it if it is new), as it does for a personal grant: the
+          // failure path deletes the replacement secret it would point at.
+          if (revivedConnectionPrevious && changedAgentGrant)
+            revivedGrantMutation = { previous: existingAgentGrant ?? null, current: changedAgentGrant };
         } else if (createsAgentGrantAtConnect) {
           // Without sign-in, the agent's grant is written here, carrying the
           // API key when the method has one. The grant alone gives no tools:
