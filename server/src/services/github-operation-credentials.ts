@@ -32,7 +32,7 @@ import { isLowTrustQuarantined } from "./source-trust.js";
 
 export type GitHubCredentialSummary = {
   status: "available" | "absent" | "unavailable";
-  source?: "personal" | "dedicated";
+  source?: "personal" | "dedicated" | "delegated";
   login?: string;
   reason?: string;
   connectionId?: string;
@@ -676,7 +676,7 @@ async function resolveCapturedGitHubCredentials(
       {
         agentId: run.agentId,
         heartbeatRunId: run.id,
-        allowStandingDelegation: false,
+        allowStandingDelegation: true,
         responsibleUserId:
           context?.cause === "company_default"
             ? null
