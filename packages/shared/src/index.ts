@@ -1432,6 +1432,7 @@ export type {
   GitWorktreeBranchIncoherenceEvidence,
   GitWorktreeInProgressOperation,
   HeartbeatRun,
+  GitHubIdentityDiagnostic,
   HeartbeatRunEvent,
   HeartbeatRunStatusPhase,
   HeartbeatRunStartupStageEvent,
