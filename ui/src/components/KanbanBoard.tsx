@@ -151,11 +151,15 @@ interface Agent {
   name: string;
 }
 
+/** Name and avatar of an operator (a user) a task is assigned to. */
+export type UserAssigneeLookup = (userId: string) => { name: string; avatarUrl: string | null };
+
 interface KanbanBoardProps {
   issues: Issue[];
   agents?: Agent[];
   projectById?: ReadonlyMap<string, Pick<Project, "name" | "color">>;
   showProjects?: boolean;
+  userAssignee?: UserAssigneeLookup;
   liveIssueIds?: Set<string>;
   compactCards?: boolean;
   collapsedStatuses?: string[];
@@ -173,6 +177,7 @@ function KanbanColumn({
   issues,
   agents,
   projectById,
+  userAssignee,
   liveIssueIds,
   subtreeLiveCounts,
   compactCards = false,
@@ -185,6 +190,7 @@ function KanbanColumn({
   issues: Issue[];
   agents?: Agent[];
   projectById?: KanbanBoardProps["projectById"];
+  userAssignee?: UserAssigneeLookup;
   liveIssueIds?: Set<string>;
   subtreeLiveCounts?: ReadonlyMap<string, number>;
   compactCards?: boolean;
@@ -252,6 +258,7 @@ function KanbanColumn({
               issue={issue}
               agents={agents}
               project={issue.projectId ? projectById?.get(issue.projectId) : undefined}
+              userAssignee={userAssignee}
               isLive={liveIssueIds?.has(issue.id)}
               subtreeLiveCount={subtreeLiveCounts?.get(issue.id) ?? 0}
               compact={compactCards}
@@ -284,6 +291,7 @@ function KanbanCard({
   issue,
   agents,
   project,
+  userAssignee,
   isLive,
   subtreeLiveCount = 0,
   isOverlay,
@@ -293,6 +301,7 @@ function KanbanCard({
   issue: Issue;
   agents?: Agent[];
   project?: Pick<Project, "name" | "color">;
+  userAssignee?: UserAssigneeLookup;
   isLive?: boolean;
   subtreeLiveCount?: number;
   isOverlay?: boolean;
@@ -389,6 +398,10 @@ function KanbanCard({
               </span>
             );
           })()}
+          {!issue.assigneeAgentId && issue.assigneeUserId && userAssignee && (() => {
+            const user = userAssignee(issue.assigneeUserId);
+            return <Identity name={user.name} avatarUrl={user.avatarUrl} size="xs" />;
+          })()}
         </div>
         {project ? (
           <Badge variant="outline" className={cn(brandChipBadge.gray, "mt-2 max-w-full min-w-0")} title={project.name}>
@@ -412,6 +425,7 @@ export function KanbanBoard({
   agents,
   projectById,
   showProjects = false,
+  userAssignee,
   liveIssueIds,
   compactCards = false,
   collapsedStatuses = [],
@@ -490,6 +504,7 @@ export function KanbanBoard({
       projectById={showProjects ? projectById : undefined}
       issues={columnIssues[status] ?? []}
       agents={agents}
+      userAssignee={userAssignee}
       liveIssueIds={liveIssueIds}
       subtreeLiveCounts={subtreeLiveCounts}
       compactCards={compactCards}
@@ -522,6 +537,7 @@ export function KanbanBoard({
             issue={activeIssue}
             agents={agents}
             project={showProjects && activeIssue.projectId ? projectById?.get(activeIssue.projectId) : undefined}
+            userAssignee={userAssignee}
             isOverlay
             compact={compactCards}
           />
