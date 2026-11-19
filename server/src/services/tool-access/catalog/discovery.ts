@@ -282,7 +282,8 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       // `tools/list` is read-only, so a 400 can safely be retried after the MCP
       // initialize handshake. Stateful servers such as Supabase require the
       // returned Mcp-Session-Id on every non-initialization request.
-      if (legacyResponse.status === 400) {
+      // dd: Obot's gateway answers a sessionless request with 405 instead.
+      if (legacyResponse.status === 400 || legacyResponse.status === 405) {
         try {
           const initialized = await initializeMcpHttpSession({
             send: sendRemote,
@@ -302,7 +303,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       return legacyResponse;
     };
     let response = await negotiate() ?? await listFirstPage();
-    if (savedProtocolVersion && response.status === 400) {
+    if (savedProtocolVersion && (response.status === 400 || response.status === 405)) {
       // The server no longer accepts the saved version (for example it moved to
       // stateless MCP). Listing is read-only, so probe once more and retry.
       await response.body?.cancel().catch(() => undefined);
