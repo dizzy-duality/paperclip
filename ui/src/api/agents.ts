@@ -110,6 +110,12 @@ function agentPath(id: string, companyId?: string, suffix = "") {
   return withCompanyScope(`/agents/${encodeURIComponent(id)}${suffix}`, companyId);
 }
 
+export interface AgentRunHold {
+  reason: "off_hours";
+  until: string | null;
+  heldRuns: number;
+}
+
 export const agentsApi = {
   projectAccess: (id: string) => api.get<AgentProjectAccess>(`/agents/${id}/project-access`),
   addProjectAccess: (id: string, projectIds: string[]) => api.post<AgentProjectAccess>(`/agents/${id}/project-access`, { projectIds }),
@@ -209,6 +215,11 @@ export const agentsApi = {
     api.post<AgentKeyCreated>(agentPath(id, companyId, "/keys"), { name, ...(scope ? { scope } : {}) }),
   revokeKey: (agentId: string, keyId: string, companyId?: string) =>
     api.delete<{ ok: true }>(agentPath(agentId, companyId, `/keys/${encodeURIComponent(keyId)}`)),
+  runHold: (id: string, companyId?: string) =>
+    api.get<{ hold: AgentRunHold | null }>(agentPath(id, companyId, "/run-hold")),
+  resumeRunHold: (id: string, companyId?: string) =>
+    api.post<{ outcome: "started" | "requested" | "no_held_run"; runId: string | null }>(
+      agentPath(id, companyId, "/run-hold/resume"), {}),
   runtimeState: (id: string, companyId?: string) =>
     api.get<AgentRuntimeState>(agentPath(id, companyId, "/runtime-state")),
   taskSessions: (id: string, companyId?: string) =>

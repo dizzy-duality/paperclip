@@ -9,6 +9,8 @@ import { ProviderFailureNotice } from "@/components/ProviderFailureNotice";
 import { readProviderFailure, runFailureMessage } from "@paperclipai/shared";
 import { AgentConnectionInstructions } from "@/features/connections/ConnectionInstructions";
 import type { AgentInstructionCandidate, AgentInstructionsBundle } from "@paperclipai/shared";
+import { AgentRunHoldNotice } from "../components/AgentRunHoldNotice";
+import { canBoardManageRuntime } from "@/lib/recovery-reconcile";
 import { InstructionHistory } from "../components/InstructionHistory";
 import { SleepingZs } from "../components/onboarding/SleepingZs";
 import { AgentCharacter } from "../components/AgentCharacter";
@@ -1079,6 +1081,11 @@ export function AgentDetail() {
           ) : null}
         </div>
       ) : null}
+
+      {activeView === "overview" && resolvedCompanyId && (
+        <AgentRunHoldNotice agentId={agent.id} agentName={agent.name} companyId={resolvedCompanyId}
+          canResume={canBoardManageRuntime(resolvedCompanyId, boardAccess)} />
+      )}
 
       {/* View content */}
       {isAgentAuditView(activeView) && resolvedCompanyId ? (

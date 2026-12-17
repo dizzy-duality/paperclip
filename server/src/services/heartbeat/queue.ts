@@ -38,7 +38,7 @@ import { assertTaskRetryConversationAllowed, readTaskRetryIntent, readTaskRetryB
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { withExternalAdmissionGuard, assertNoExternalOverlap } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
-import { normalizeAgentNameKey } from "./retries.js";
+import { isOperatorRequestedRun, normalizeAgentNameKey } from "./retries.js";
 import { publishActiveDotComment } from "../dot-assignment-follow-up.js";
 import { publishActiveMuseComment } from "../muse-assignment-follow-up.js";
 import {
@@ -208,7 +208,7 @@ import {
   type AgentOrgRow,
 } from "../agent-invokability.js";
 import { supportsUnscopedHeartbeat, supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
-import { ISSUE_BLOCKER_STALLED_WAKE_REASON, isUuidLike } from "@paperclipai/shared";
+import { ISSUE_BLOCKER_STALLED_WAKE_REASON, isUuidLike, isWithinActiveHours, nextActiveHoursOpening } from "@paperclipai/shared";
 import { retryChatControlAdmission } from "../chat-control-admission-retry.js";
 
 import type { HeartbeatServiceOptions } from "../heartbeat.js";
@@ -2591,6 +2591,141 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     });
   }
 
+  // Why an agent's automatic runs stay queued, or null when nothing holds them.
+  // Outside its active hours, hold automatic runs until the window opens.
+  // Provider usage-limit holds are handled per-credential by upstream's
+  // deferRunForProviderLimit. An operator-requested run (a manual run,
+  // "Retry now", "Resume now") still starts.
+  function readAgentRunHold(
+    policy: ReturnType<typeof parseHeartbeatPolicy>,
+    now = new Date(),
+  ): { reason: "off_hours"; until: Date | null } | null {
+    const { activeHours } = policy;
+    if (activeHours !== null && !isWithinActiveHours(activeHours, now)) {
+      return { reason: "off_hours", until: null };
+    }
+    return null;
+  }
+
+  async function listHeldQueuedRuns(agentId: string) {
+    const queued = await db
+      .select({
+        id: heartbeatRuns.id,
+        invocationSource: heartbeatRuns.invocationSource,
+        contextSnapshot: heartbeatRuns.contextSnapshot,
+        scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
+      })
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "queued")))
+      .orderBy(asc(heartbeatRuns.createdAt));
+    return queued.filter((run) => !isOperatorRequestedRun(run));
+  }
+
+  async function getAgentRunHold(agentId: string) {
+    const agent = await getAgent(agentId);
+    if (!agent) throw notFound("Agent not found");
+    const hold = readAgentRunHold(parseHeartbeatPolicy(agent));
+    if (!hold) return null;
+    return {
+      reason: hold.reason,
+      until: hold.until?.toISOString() ?? null,
+      heldRuns: (await listHeldQueuedRuns(agentId)).length,
+    };
+  }
+
+  // The queued-run lane is deadline-driven: without this, a run held outside
+  // active hours would wait for an unrelated notification after the window
+  // opens. Returns the earliest opening and the companies due at that instant.
+  async function nextHeldQueuedRunAt(): Promise<{ nextAt: number | null; companyIds: string[] }> {
+    const cutoff = await getWorktreeExecutionCutoff();
+    const rows = await db
+      .selectDistinct({ agentId: heartbeatRuns.agentId, companyId: heartbeatRuns.companyId })
+      .from(heartbeatRuns)
+      .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
+      .where(and(
+        eq(heartbeatRuns.status, "queued"),
+        eq(companies.status, "active"),
+        cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
+      ));
+    let nextAt: number | null = null;
+    const companyIds = new Set<string>();
+    const now = new Date();
+    for (const { agentId, companyId } of rows) {
+      const heldRuns = await listHeldQueuedRuns(agentId);
+      if (heldRuns.length === 0) continue;
+      const agent = await getAgent(agentId);
+      if (!agent) continue;
+      const policy = parseHeartbeatPolicy(agent);
+      const hold = readAgentRunHold(policy, now);
+      if (!hold) {
+        // The hold ended but runs it held are still queued: they are due now.
+        // Each such run earns one pass, so one that stays queued for another
+        // reason does not keep the lane looping.
+        const stranded = heldRuns.filter((run) => reportedHeldRunIds.delete(run.id));
+        if (stranded.length > 0) {
+          const due = now.getTime();
+          if (nextAt === null || due < nextAt) {
+            nextAt = due;
+            companyIds.clear();
+            companyIds.add(companyId);
+          } else if (due === nextAt) {
+            companyIds.add(companyId);
+          }
+        }
+        continue;
+      }
+      const endsAt = policy.activeHours ? nextActiveHoursOpening(policy.activeHours, now)?.getTime() ?? null : null;
+      if (endsAt !== null) {
+        if (nextAt === null || endsAt < nextAt) {
+          nextAt = endsAt;
+          companyIds.clear();
+          companyIds.add(companyId);
+        } else if (endsAt === nextAt) {
+          companyIds.add(companyId);
+        }
+      }
+    }
+    return { nextAt, companyIds: [...companyIds] };
+  }
+
+  // Runs this process has already reported as held. A newly held run wakes
+  // the queued-run lane once so it re-reads nextHeldQueuedRunAt; repeated holds
+  // of the same run do not, which would otherwise re-run the lane on every pass.
+  const reportedHeldRunIds = new Set<string>();
+  async function reportHeldRuns(companyId: string, runIds: string[]) {
+    const fresh = runIds.filter((id) => !reportedHeldRunIds.has(id));
+    if (fresh.length === 0) return;
+    if (reportedHeldRunIds.size > 10_000) reportedHeldRunIds.clear();
+    for (const id of fresh) reportedHeldRunIds.add(id);
+    await db.transaction((tx) => notifyQueuedRunDispatch(tx, { companyId }))
+      .catch((err: unknown) => logger.warn({ err, companyId }, "failed to wake queued-run dispatch for a held run"));
+  }
+
+  // "Resume now": start the oldest held run as if an operator asked for it.
+  async function resumeHeldRun(agentId: string) {
+    const [run] = await listHeldQueuedRuns(agentId);
+    if (!run) return { outcome: "no_held_run" as const, runId: null };
+    const now = new Date();
+    await db
+      .update(heartbeatRuns)
+      .set({
+        contextSnapshot: {
+          ...parseObject(run.contextSnapshot),
+          holdResumedRunId: run.id,
+          holdResumedAt: now.toISOString(),
+        },
+        updatedAt: now,
+      })
+      .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued")));
+    const started = await startNextQueuedRunForAgent(agentId);
+    return {
+      outcome: started.some((claimed) => claimed.id === run.id)
+        ? ("started" as const)
+        : ("requested" as const),
+      runId: run.id,
+    };
+  }
+
   async function runQueuedDispatchPass(agentId: string, { attachSetupRequest, retryRefused, triedRunIds }: QueuedDispatchRequest,
     signal: AbortSignal) {
     // Cancelled after the pass ends: cancelRunInternal promotes the agent's
@@ -2645,6 +2780,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (queuedRuns.length === 0) return [];
       if (queuedRuns.every(run => !run.startedAt) && !await canStartNewExternalBotWork(agent)) return [];
 
+      const hold = readAgentRunHold(policy);
+
       const dependencyReadiness = await listQueuedRunDependencyReadiness(agent.companyId, queuedRuns);
       const queuedIssueIds = [...new Set(queuedRuns.flatMap((run) => {
         const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
@@ -2663,8 +2800,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const slots = { full: false };
       let claimAttempts = 0;
       const triedThisPass: string[] = [];
+      let heldRuns = 0;
+      const heldRunIds: string[] = [];
       for (let candidate = dispatcher.next(); candidate; candidate = dispatcher.next()) {
         if (claimedRuns.length >= availableSlots || slots.full || isRunAdmissionClosed() || signal.aborted) break;
+        if (hold && !isOperatorRequestedRun(candidate)) {
+          heldRuns += 1;
+          heldRunIds.push(candidate.id);
+          continue;
+        }
         const taskStamp = queuedRunTaskStamp(candidate, issueById);
         if (triedRunIds.has(candidate.id) || (!retryRefused && claimBackedOff(candidate.id, new Date(), taskStamp))) continue;
         if (claimAttempts >= QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS) {
@@ -2715,6 +2859,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // controller lease that only the run's own execution renews; waiting
         // for the rest of a slow batch to be claimed let that lease lapse.
         startClaimedRun(claimed);
+      }
+      if (heldRunIds.length > 0) await reportHeldRuns(agent.companyId, heldRunIds);
+      if (heldRuns > 0 && hold?.reason === "off_hours") {
+        logger.info(
+          { agentId, heldRuns, activeHours: policy.activeHours },
+          "agent is outside its active hours; leaving automatic runs queued until they start",
+        );
       }
       return claimedRuns;
     }
@@ -5918,5 +6069,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     parseHeartbeatPolicy,
     nextTimerHeartbeatAt,
     claimDueTimerHeartbeat,
+    getAgentRunHold,
+    resumeHeldRun,
+    nextHeldQueuedRunAt,
   };
 }

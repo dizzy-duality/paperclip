@@ -1,7 +1,9 @@
 import { and, asc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
 import { agents, companies, heartbeatRuns, type Db } from "@paperclipai/db";
+import { isWithinActiveHours } from "@paperclipai/shared";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "./instance-settings.js";
-import { maxConcurrentRunsSql } from "./heartbeat/timer-policy.js";
+import { maxConcurrentRunsSql, parseHeartbeatPolicy } from "./heartbeat/timer-policy.js";
+import { isOperatorRequestedRun } from "./heartbeat/retries.js";
 
 export const QUEUED_RUN_REDRIVE_AFTER_MS = 60_000;
 export const QUEUED_RUN_REDRIVE_MAX_INTERVAL_MS = 15 * 60_000;
@@ -37,6 +39,10 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
     issueId: sql<string | null>`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
     createdAt: heartbeatRuns.createdAt,
     cursorAt: sql<string>`to_char(${heartbeatRuns.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+    invocationSource: heartbeatRuns.invocationSource,
+    contextSnapshot: heartbeatRuns.contextSnapshot,
+    scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
+    agentRuntimeConfig: agents.runtimeConfig,
   }).from(heartbeatRuns)
     .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
     .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
@@ -60,8 +66,25 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
 }
 
 async function listUndispatchedQueuedRunPage(db: Db, companyId: string | undefined, createdAfter: Date | null | undefined,
-  after: PageCursor | null, limit: number): Promise<Array<UndispatchedQueuedRun & { cursorAt: string }>> {
+  after: PageCursor | null, limit: number) {
   return undispatchedQueuedRunPageQuery(db, companyId, createdAfter, after, limit);
+}
+
+function isHeldOutsideActiveHours(row: {
+  runId: string;
+  invocationSource: string;
+  contextSnapshot: unknown;
+  scheduledRetryAt: Date | null;
+  agentRuntimeConfig: unknown;
+}, now: Date): boolean {
+  const { activeHours } = parseHeartbeatPolicy({ runtimeConfig: row.agentRuntimeConfig } as typeof agents.$inferSelect);
+  if (!activeHours || isWithinActiveHours(activeHours, now)) return false;
+  return !isOperatorRequestedRun({
+    id: row.runId,
+    invocationSource: row.invocationSource,
+    contextSnapshot: row.contextSnapshot as Record<string, unknown> | null,
+    scheduledRetryAt: row.scheduledRetryAt,
+  });
 }
 
 /** Every undispatched queued run, read page by page with no cap; one
@@ -82,10 +105,20 @@ export async function readUndispatchedQueuedRuns(db: Db, options: { companyId?: 
   const maxRuns = options.maxRuns ?? Number.POSITIVE_INFINITY;
   const runs: UndispatchedQueuedRun[] = [];
   let after: PageCursor | null = options.after ?? null;
+  const now = new Date();
   for (;;) {
     const want = Math.min(pageSize, maxRuns - runs.length);
     const page = await listUndispatchedQueuedRunPage(db, options.companyId, options.createdAfter, after, want);
-    runs.push(...page.map(({ cursorAt: _cursorAt, ...run }) => run));
+    for (const row of page) {
+      if (isHeldOutsideActiveHours(row, now)) continue;
+      runs.push({
+        runId: row.runId,
+        companyId: row.companyId,
+        agentId: row.agentId,
+        issueId: row.issueId,
+        createdAt: row.createdAt,
+      });
+    }
     if (page.length < want) return { runs, next: null };
     const last = page[page.length - 1]!;
     after = { at: last.cursorAt, runId: last.runId };

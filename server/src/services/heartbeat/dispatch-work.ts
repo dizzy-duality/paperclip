@@ -13,6 +13,7 @@ export function registerRunDispatchWork(
     nextScheduledRetryAt(): Promise<number | null>;
     resumeQueuedRunsAfterDrain(scope?: RunDispatchScope): Promise<unknown>;
     listUndispatchedQueuedRuns?(scope?: RunDispatchScope): Promise<UndispatchedQueuedRun[]>;
+    nextHeldQueuedRunAt?(): Promise<{ nextAt: number | null; companyIds: string[] }>;
     schedulingSuppressed(): Promise<boolean>;
   },
   canRun: () => boolean,
@@ -32,6 +33,7 @@ export function registerRunDispatchWork(
   const scopes = new Set<string>(["*"]);
   const redrive = createQueuedRunRedriveSchedule();
   let dispatched: "all" | Set<string> = new Set();
+  let heldWake: { at: number; companyIds: string[] } | null = null;
   let unsubscribeRefresh: (() => void) | undefined;
   const queue = registerDeadlineWork(coordinator, DELIVERY_QUEUES.queuedRunDispatch, {
     retryMs: 30_000,
@@ -43,6 +45,10 @@ export function registerRunDispatchWork(
       const dueWakes = takeDueAutomaticRunWakes();
       if (dueWakes.all) scopes.add("*");
       for (const companyId of dueWakes.companyIds) scopes.add(JSON.stringify({ companyId }));
+      if (heldWake && Date.now() >= heldWake.at) {
+        for (const companyId of heldWake.companyIds) scopes.add(JSON.stringify({ companyId }));
+        heldWake = null;
+      }
       const requested = scopes.has("*") ? ["*"] : [...scopes];
       if (requested[0] === "*") scopes.clear();
       else for (const hint of requested) scopes.delete(hint);
@@ -83,7 +89,12 @@ export function registerRunDispatchWork(
       }
       for (const companyId of plan.companyIds) scopes.add(JSON.stringify({ companyId }));
       const wakeAt = nextAutomaticRunWakeAt();
-      return plan.nextAt === null ? wakeAt : wakeAt === null ? plan.nextAt : Math.min(plan.nextAt, wakeAt);
+      const held = owner.nextHeldQueuedRunAt ? await owner.nextHeldQueuedRunAt() : null;
+      heldWake = held && held.nextAt !== null && held.companyIds.length > 0
+        ? { at: held.nextAt, companyIds: held.companyIds }
+        : null;
+      const candidates = [plan.nextAt, wakeAt, held?.nextAt ?? null].filter((at): at is number => at !== null);
+      return candidates.length > 0 ? Math.min(...candidates) : null;
     },
   });
   const refresh = () => {

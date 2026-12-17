@@ -1423,6 +1423,9 @@ export function heartbeatService(
     parseHeartbeatPolicy,
     nextTimerHeartbeatAt,
     claimDueTimerHeartbeat,
+    getAgentRunHold,
+    resumeHeldRun,
+    nextHeldQueuedRunAt,
   } = heartbeatQueue;
 
   // Earlier factories capture these callbacks before queue construction.
@@ -4861,8 +4864,12 @@ export function heartbeatService(
         resumeQueuedRunsAfterDrain,
         listUndispatchedQueuedRuns: async scope => listUndispatchedQueuedRuns(db,
           { ...scope, createdAfter: await getWorktreeExecutionCutoff() }),
+        nextHeldQueuedRunAt,
         schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
       }, () => canRun() && readTaskDrain(new Date()) === null),
+    getAgentRunHold,
+    resumeHeldRun,
+    nextHeldQueuedRunAt,
     promoteDueScheduledRetries,
     retryScheduledRetryNow,
 

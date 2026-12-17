@@ -34,6 +34,7 @@ import { DispositionRecoveryProvider } from "../components/DispositionRecoveryNo
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { AgentIdentity } from "@/components/AgentIdentity";
+import { AgentRunHoldNotice } from "../components/AgentRunHoldNotice";
 import { clearLegacyChatMessageRequests } from "@/lib/chat-message-request";
 import { isOnboardingWelcomeChoice, OnboardingWelcomeContext, type WelcomeAnimation } from "@/lib/onboarding-chat";
 import { agentChatDraft } from "@/lib/agent-chat-draft";
@@ -3705,6 +3706,21 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   );
 
   const liveRunCount = liveRunSummary.count;
+  // Shares the active-run cache entry; only a queued run can be held.
+  const { data: queuedRunAgentId = null } = useQuery<
+    ActiveRunForIssue | null,
+    Error,
+    string | null
+  >({
+    queryKey: queryKeys.issues.activeRun(issueId!),
+    queryFn: () => heartbeatsApi.activeRunForIssue(issueId!),
+    enabled:
+      !!issueId && (!!issue?.executionRunId || issue?.status === "in_progress"),
+    select: (run) => (run?.status === "queued" ? run.agentId : null),
+    placeholderData: keepPreviousDataForSameQueryTail<ActiveRunForIssue | null>(
+      issueId ?? "pending",
+    ),
+  });
   const { data: activeRunSummary = EMPTY_LIVE_RUN_SUMMARY } = useQuery<
     ActiveRunForIssue | null,
     Error,
@@ -8763,6 +8779,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   : undefined
               }
             >
+              {queuedRunAgentId && (
+                <AgentRunHoldNotice agentId={queuedRunAgentId} companyId={issue.companyId}
+                  agentName={agentMap?.get(queuedRunAgentId)?.name ?? "This agent"} canResume={canManageBoardRuntime} />
+              )}
               {resolvedDetailTab === "chat" ? (
                 <WorkspaceBaseRefRecoveryProvider issue={issue} agentMap={agentMap} onRepaired={() => { invalidateIssueDetail(); invalidateIssueCollections(); }}
                   baseRefUnavailableReason={!canManageBoardRuntime ? "You don’t have permission to repair this task’s workspace." : null}
