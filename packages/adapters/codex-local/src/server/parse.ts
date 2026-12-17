@@ -150,6 +150,36 @@ export function isCodexUnknownSessionError(stdout: string, stderr: string): bool
   );
 }
 
+// Codex's own failures reach stdout as `error` / `turn.failed` events. Every
+// other JSONL event (item.*, turn.completed, …) carries the agent's transcript:
+// the files it read, the commands it ran, what it wrote. A task that merely
+// mentions "usage limit" must not classify the run as provider_quota.
+function codexOwnStdout(stdout: string): string {
+  return stdout
+    .split(/\r?\n/)
+    .flatMap((line) => {
+      const event = parseJson(line.trim());
+      if (!event) return [line];
+      const type = asString(event.type, "");
+      if (!type) return [line];
+      if (type === "error") return [asString(event.message, "")];
+      if (type === "turn.failed") return [asString(parseObject(event.error).message, "")];
+      return [];
+    })
+    .join("\n");
+}
+
+function buildCodexOwnErrorHaystack(input: {
+  stdout?: string | null;
+  stderr?: string | null;
+  errorMessage?: string | null;
+}): string {
+  return buildCodexErrorHaystack({
+    ...input,
+    stdout: codexOwnStdout(input.stdout ?? ""),
+  });
+}
+
 function buildCodexErrorHaystack(input: {
   stdout?: string | null;
   stderr?: string | null;
@@ -330,7 +360,7 @@ export function extractCodexRetryNotBefore(input: {
   stderr?: string | null;
   errorMessage?: string | null;
 }, now = new Date()): Date | null {
-  const haystack = buildCodexErrorHaystack(input);
+  const haystack = buildCodexOwnErrorHaystack(input);
   const usageLimitMatch =
     haystack.match(CODEX_USAGE_LIMIT_RE) ??
     haystack.match(CODEX_USAGE_LIMIT_SUBSCRIPTION_RE);
@@ -343,7 +373,7 @@ export function isCodexTransientUpstreamError(input: {
   stderr?: string | null;
   errorMessage?: string | null;
 }): boolean {
-  const haystack = buildCodexErrorHaystack(input);
+  const haystack = buildCodexOwnErrorHaystack(input);
 
   if (isCodexProviderQuotaError(input)) return false;
   if (!CODEX_TRANSIENT_UPSTREAM_RE.test(haystack)) return false;
@@ -357,6 +387,6 @@ export function isCodexProviderQuotaError(input: {
   stderr?: string | null;
   errorMessage?: string | null;
 }): boolean {
-  const haystack = buildCodexErrorHaystack(input);
+  const haystack = buildCodexOwnErrorHaystack(input);
   return CODEX_PROVIDER_QUOTA_RE.test(haystack) || extractCodexRetryNotBefore(input) != null;
 }
