@@ -48,7 +48,11 @@ export async function sharedAgentGrantIds(
 export async function reauthorizeAgentGrant(
   tx: Pick<Db, "select" | "delete">,
   grant: Pick<ConnectionGrant, "id" | "companyId" | "kind">,
-  next: { authorizingUserId: string | null; externalId?: string | null },
+  next: {
+    authorizingUserId: string | null;
+    externalId?: string | null;
+    onClearedDelegations?: (rows: Array<typeof connectionGrantDelegations.$inferSelect>) => void;
+  },
 ): Promise<{ createdByUserId?: string }> {
   if (grant.kind !== "agent") return {};
   const [current] = await tx.select({ createdByUserId: connectionGrants.createdByUserId, providerTenant: connectionGrants.providerTenant })
@@ -60,10 +64,11 @@ export async function reauthorizeAgentGrant(
   const accountChanged = Boolean(next.externalId && previousExternalId && next.externalId !== previousExternalId);
   const authorizerChanged = Boolean(next.authorizingUserId && next.authorizingUserId !== current.createdByUserId);
   if (accountChanged || authorizerChanged) {
-    await tx.delete(connectionGrantDelegations).where(and(
+    const deleted = await tx.delete(connectionGrantDelegations).where(and(
       eq(connectionGrantDelegations.companyId, grant.companyId),
       eq(connectionGrantDelegations.grantId, grant.id),
-    ));
+    )).returning();
+    if (deleted.length > 0) next.onClearedDelegations?.(deleted);
   }
   return next.authorizingUserId ? { createdByUserId: next.authorizingUserId } : {};
 }
@@ -93,7 +98,11 @@ export function createAgentGrantStore(db: Db) {
     providerTenant?: ConnectionGrant["providerTenant"];
     externalId?: string | null;
     actor?: ActorInfo;
-  }): Promise<{ previous: ConnectionGrant | null; current: ConnectionGrant }> {
+  }): Promise<{
+    previous: ConnectionGrant | null;
+    current: ConnectionGrant;
+    clearedDelegations: Array<typeof connectionGrantDelegations.$inferSelect>;
+  }> {
     return db.transaction(async (tx) => {
       // Lock the connection first: with no grant rows yet, locking grants
       // alone would let two concurrent connects each add a different agent.
@@ -118,10 +127,14 @@ export function createAgentGrantStore(db: Db) {
         );
       }
       const previous = grants.find((grant) => grant.subjectAgentId === input.subjectAgentId) ?? null;
+      let clearedDelegations: Array<typeof connectionGrantDelegations.$inferSelect> = [];
       const authorizer = previous
         ? await reauthorizeAgentGrant(tx, previous, {
             authorizingUserId: connectionActorUserId(input.actor),
             externalId: input.externalId ?? null,
+            onClearedDelegations: (rows) => {
+              clearedDelegations = rows;
+            },
           })
         : {};
       const [current] = previous
@@ -171,7 +184,7 @@ export function createAgentGrantStore(db: Db) {
           credentialSecretRefCount: input.credentialSecretRefs.length,
         },
       });
-      return { previous, current };
+      return { previous, current, clearedDelegations };
     });
   }
 

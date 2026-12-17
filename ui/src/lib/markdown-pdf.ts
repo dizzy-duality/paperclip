@@ -84,7 +84,8 @@ function block(node: RootContent, definitions: Map<string, string>): Content | n
 function collectDefinitions(nodes: RootContent[], definitions = new Map<string, string>()): Map<string, string> {
   for (const node of nodes) {
     if (node.type === "definition") {
-      definitions.set(node.identifier.toLowerCase(), node.url);
+      const key = node.identifier.toLowerCase();
+      if (!definitions.has(key)) definitions.set(key, node.url);
     } else if ("children" in node && Array.isArray(node.children)) {
       collectDefinitions(node.children as RootContent[], definitions);
     }

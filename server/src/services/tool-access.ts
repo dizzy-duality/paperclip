@@ -117,7 +117,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { and, asc, desc, eq, inArray, max, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, connectionGrantMembers, connectionGrants, companyMemberships, principalPermissionGrants, userSecretDefinitions, plugins, toolAccessAuditEvents, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolStdioCommandTemplates, toolCallEvents, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { agents, connectionGrantDelegations, connectionGrantMembers, connectionGrants, companyMemberships, principalPermissionGrants, userSecretDefinitions, plugins, toolAccessAuditEvents, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolStdioCommandTemplates, toolCallEvents, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { AppDefinition, ConnectionGrantKind, CreateToolApplication, CreateToolConnection, ConnectToolApp, ConnectToolAppResult, CreateToolStdioCommandTemplate, FinishToolApp, FinishToolAppResult, CreateToolProfileBindingForProfile, CreateToolProfileEntryForProfile, DeploymentExposure, DeploymentMode, ImportMcpJson, McpConnectionCredentialRef, McpJsonImportPreview, ToolApplication, ToolCatalogEntry, ToolCatalogRefreshResult, ToolConnection, ToolConnectionInstall, ToolConnectionHealthCheckResult, ToolConnectionAuthKind, ToolConnectionCredentialPolicy, ToolConnectionCredentialSource, ToolConnectionTransport, ToolAppMetadataPreflightResult, ToolExampleInstallResult, ToolExampleSmokeCheck, ToolExampleSmokeResult, ToolExampleSummary, ToolProfileBinding, ToolProfileEntry, ToolPolicyDecision, ToolStdioCommandTemplate, UpdateToolApplication, UpdateToolConnection, VercelConnectCredentialReference } from "@paperclipai/shared";
 import { connectionSourceSlug, isPluginAppSlug, parsePluginAppSlug, getAppDefinitionForUrl, getAvailableConnectionMethods, getConnectableAppDefinition, recommendedDefaultsForApp, type ConnectionMethodDef } from "@paperclipai/shared";
 import {
@@ -2548,6 +2548,7 @@ export function toolAccessService(
     let revivedGrantMutation: {
       previous: typeof connectionGrants.$inferSelect | null;
       current: typeof connectionGrants.$inferSelect;
+      clearedDelegations?: Array<typeof connectionGrantDelegations.$inferSelect>;
     } | null = null;
     let personalPublicSetupEstablished = false;
 
@@ -2977,7 +2978,9 @@ export function toolAccessService(
             connectionId: connectionRow.id,
             subjectAgentId: dedicatedAgentId,
             credentialSecretRefs,
-            providerTenant: githubPatTenant ? { github: githubPatTenant } : undefined,
+            providerTenant: githubPatTenant
+              ? { externalId: githubPatTenant.userId, github: githubPatTenant }
+              : undefined,
             externalId: githubPatTenant?.userId ?? null,
             actor,
           });
@@ -3301,7 +3304,7 @@ export function toolAccessService(
             }
 
             if (connectionMutationIsStillCurrent && revivedGrantMutation) {
-              const { previous, current } = revivedGrantMutation;
+              const { previous, current, clearedDelegations } = revivedGrantMutation;
               const [latestGrant] = await tx
                 .select()
                 .from(connectionGrants)
@@ -3337,6 +3340,12 @@ export function toolAccessService(
                     updatedAt: previous.updatedAt,
                   })
                   .where(eq(connectionGrants.id, current.id));
+                if (clearedDelegations?.length) {
+                  await tx
+                    .insert(connectionGrantDelegations)
+                    .values(clearedDelegations)
+                    .onConflictDoNothing();
+                }
               } else if (!previous && mutationIsStillCurrent) {
                 await tx
                   .delete(connectionGrants)

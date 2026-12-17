@@ -17282,19 +17282,33 @@ describeEmbeddedPostgres("tool access service", () => {
       expect(after?.credentialSecretRefs.map((ref) => ref.secretId)).toEqual(before?.credentialSecretRefs.map((ref) => ref.secretId));
     });
 
-    it("restores the dedicated grant when a reconnect with a new PAT fails", async () => {
+    it("restores the dedicated grant and delegations when a reconnect with a new PAT fails", async () => {
       const { company, service, fetchMock, input, first, grantOf } = await connectPat("agent");
       const before = await grantOf();
+      const delegateAgent = await createAgent(db, company.id);
+      await db.insert(connectionGrantDelegations).values({
+        companyId: company.id,
+        grantId: before!.id,
+        agentId: delegateAgent.id,
+        createdByUserId: "local-board",
+      });
+      const bobActor = { actorType: "user" as const, actorId: "bob", actorSource: "local_implicit" as const };
       fetchMock.mockImplementation(async (url) => githubApiResponse(url) ?? Promise.reject(new Error("provider unavailable")));
       await expect(service.connectGalleryApp(company.id, {
         ...input,
         reconnectConnectionId: first.connectionId,
         credentialValues: { "credentials.authorization": "pat-fixture-two" },
-      }, actor)).rejects.toMatchObject({ status: 502 });
+      }, bobActor)).rejects.toMatchObject({ status: 502 });
       const after = await grantOf();
       expect(after?.credentialSecretRefs).toEqual(before?.credentialSecretRefs);
+      expect(after?.createdByUserId).toBe("local-board");
       const [secret] = await db.select().from(companySecrets).where(eq(companySecrets.id, before!.credentialSecretRefs[0]!.secretId));
       expect(secret.deletedAt).toBeNull();
+      const remaining = await db
+        .select()
+        .from(connectionGrantDelegations)
+        .where(eq(connectionGrantDelegations.grantId, before!.id));
+      expect(remaining).toHaveLength(1);
     });
 
     it("clears stale delegations and updates createdByUserId when reconnected by another authorizer", async () => {

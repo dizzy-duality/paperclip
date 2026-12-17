@@ -2734,7 +2734,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     await db
       .update(heartbeatRuns)
       .set({
-        contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${patch}::jsonb`,
+        contextSnapshot: sql`case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object' then ${heartbeatRuns.contextSnapshot} else '{}'::jsonb end || ${patch}::jsonb`,
         updatedAt: now,
       })
       .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued")));
