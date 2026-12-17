@@ -26,6 +26,17 @@ describe("markdownToPdfDefinition", () => {
     expect(text).toContain('"text":[{"text":"[source] "},{"text":"Audited accounts, page 12."}]');
   });
 
+  it("resolves reference-style Markdown links", () => {
+    const definition = markdownToPdfDefinition("Specs", "See [the guide][docs].\n\n[docs]: https://docs.example.test");
+    const [, paragraph] = definition.content as unknown as Array<Record<string, unknown>>;
+
+    expect(paragraph.text).toEqual([
+      { text: "See " },
+      { link: "https://docs.example.test", color: "#2563eb", decoration: "underline", text: "the guide" },
+      { text: "." },
+    ]);
+  });
+
   it("makes a safe PDF file name", () => {
     expect(pdfFileName('Offerte: "glas"/kit ')).toBe("Offerte- -glas-kit.pdf");
   });

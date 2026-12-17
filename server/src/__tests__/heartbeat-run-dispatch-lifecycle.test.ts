@@ -11,7 +11,12 @@ afterEach(async () => {
   for (const stop of cleanup.splice(0)) await stop();
   vi.useRealTimers();
 });
-function fixture(input: { due?: number; suppressed?: boolean; draining?: boolean } = {}) {
+function fixture(input: {
+  due?: number;
+  suppressed?: boolean;
+  draining?: boolean;
+  held?: { nextAt: number | null; companyIds: string[] };
+} = {}) {
   vi.useFakeTimers();
   vi.setSystemTime(1_000_000);
   const dialect = new PgDialect();
@@ -23,17 +28,24 @@ function fixture(input: { due?: number; suppressed?: boolean; draining?: boolean
     return callback({ execute, transaction: db.transaction });
   } });
   const state = { due: input.due ?? null as number | null, suppressed: input.suppressed ?? false,
-    draining: input.draining ?? false, standby: false, fail: false };
+    draining: input.draining ?? false, standby: false, fail: false,
+    held: input.held ?? { nextAt: null, companyIds: [] } as { nextAt: number | null; companyIds: string[] } };
   const promote = vi.fn(async () => {
     if (state.fail) throw new Error("database unavailable");
     if (state.due !== null && state.due <= Date.now()) state.due = null;
   });
   const next = vi.fn(async () => state.due);
-  const dispatch = vi.fn(async (_scope?: { companyId: string }) => {});
+  const nextHeld = vi.fn(async () => state.held);
+  const dispatch = vi.fn(async (_scope?: { companyId: string }) => {
+    if (state.held.nextAt !== null && state.held.nextAt <= Date.now()) {
+      state.held = { nextAt: null, companyIds: [] };
+    }
+  });
   const coordinator = createDeliveryWorkCoordinator({ owner: db,
     canRun: () => !state.draining && !state.standby, canReconcile: () => !state.standby, onError: vi.fn() });
   const worker = registerRunDispatchWork(coordinator, {
     promoteDueScheduledRetries: promote, nextScheduledRetryAt: next,
+    nextHeldQueuedRunAt: nextHeld,
     resumeQueuedRunsAfterDrain: dispatch, schedulingSuppressed: async () => state.suppressed,
   }, () => !state.draining && !state.standby);
   cleanup.push(() => coordinator.stop());
@@ -124,5 +136,27 @@ describe("run dispatch obligations", () => {
     expect(f.promote).toHaveBeenCalledOnce(); expect(f.state.due).toBeNull();
     f.state.due = Date.now() + 60_000; await f.notifyRetry(); await f.settle(); await f.worker.stop();
     await vi.advanceTimersByTimeAsync(90_000); expect(f.promote).toHaveBeenCalledTimes(2);
+  });
+  it("wakes an idle dispatch lane when an active-hours hold ends, scoped to the held company", async () => {
+    const f = fixture({ held: { nextAt: 1_015_000, companyIds: ["company-held"] } });
+    await f.worker.ready;
+    expect(f.coordinator.nextWakeAt()).toBe(1_015_000);
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(f.dispatch).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.dispatch).toHaveBeenCalledTimes(2);
+    expect(f.dispatch).toHaveBeenLastCalledWith({ companyId: "company-held" });
+    expect(f.coordinator.nextWakeAt()).toBeNull();
+  });
+  it("dispatches both a notified company and a held company whose hold opens at the same time", async () => {
+    const f = fixture({ held: { nextAt: 1_010_000, companyIds: ["company-held"] } });
+    await f.worker.ready;
+    await vi.advanceTimersByTimeAsync(10_000);
+    await f.notify({ companyId: "company-other" });
+    await f.settle();
+    const scopes = f.dispatch.mock.calls.slice(1).map(([scope]) => scope?.companyId);
+    expect(scopes).toContain("company-held");
+    expect(scopes).toContain("company-other");
+    expect(f.coordinator.nextWakeAt()).toBeNull();
   });
 });

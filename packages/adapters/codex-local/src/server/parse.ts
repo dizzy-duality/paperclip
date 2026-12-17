@@ -155,15 +155,24 @@ export function isCodexUnknownSessionError(stdout: string, stderr: string): bool
 // the files it read, the commands it ran, what it wrote. A task that merely
 // mentions "usage limit" must not classify the run as provider_quota.
 function codexOwnStdout(stdout: string): string {
-  return stdout
-    .split(/\r?\n/)
-    .flatMap((line) => {
-      const event = parseJson(line.trim());
-      if (!event) return [line];
-      const type = asString(event.type, "");
-      if (!type) return [line];
-      if (type === "error") return [asString(event.message, "")];
-      if (type === "turn.failed") return [asString(parseObject(event.error).message, "")];
+  const lines = stdout.split(/\r?\n/);
+  const parsed = lines.map((line) => {
+    const event = parseJson(line.trim());
+    const type = event ? asString(event.type, "") : "";
+    return { line, event, type };
+  });
+  const sawLaterProtocolEvent = parsed.slice(1).some((entry) => entry.type.length > 0);
+  return parsed
+    .flatMap((entry, index) => {
+      if (!entry.event || !entry.type) {
+        // Captured stdout is capped at the tail; if the first line is a cut-off
+        // JSONL fragment followed by real protocol events, drop it rather than
+        // scanning a truncated transcript line as raw error text.
+        if (index === 0 && sawLaterProtocolEvent) return [];
+        return [entry.line];
+      }
+      if (entry.type === "error") return [asString(entry.event.message, "")];
+      if (entry.type === "turn.failed") return [asString(parseObject(entry.event.error).message, "")];
       return [];
     })
     .join("\n");

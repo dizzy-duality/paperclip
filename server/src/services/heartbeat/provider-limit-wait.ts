@@ -16,7 +16,7 @@ function quotaScopeLabel(scope: string): string {
 import { aiConnectionService } from "../ai-connections.js";
 import { ANTIGRAVITY_CLI_QUOTA_SCOPE } from "../antigravity-swarm-refusal.js";
 import { parseObject } from "../../adapters/utils.js";
-import { isOperatorResumedRun } from "./retries.js";
+import { isOperatorResumedRun } from "./timer-policy.js";
 import { logActivity, publishActivity } from "../activity-log.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import type { ActivityPublication } from "../../types/activity-publication.js";

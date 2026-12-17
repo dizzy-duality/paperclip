@@ -2966,65 +2966,19 @@ export function toolAccessService(
       } else if (dedicatedAgentId) {
         // Managed OAuth creates the credential-bearing grant in the callback.
         // Keep the connection free of organization secrets from the outset.
-        // A GitHub personal access token has no callback: the dedicated grant
-        // for this agent is created (or refreshed on reconnect) here with its
-        // providerTenant metadata (takes precedence over the generic no-sign-in
-        // connect agent grant path below).
-        if (githubPatTenant && credentialSecretRefs.length > 0) {
-          const [existingAgentGrant] = await db
-            .select()
-            .from(connectionGrants)
-            .where(
-              and(
-                eq(connectionGrants.companyId, companyId),
-                eq(connectionGrants.connectionId, connectionRow.id),
-                eq(connectionGrants.kind, "agent"),
-                eq(connectionGrants.subjectAgentId, dedicatedAgentId),
-              ),
-            )
-            .limit(1);
-          const [changedAgentGrant] = existingAgentGrant
-            ? await db
-                .update(connectionGrants)
-                .set({
-                  credentialSecretRefs,
-                  providerTenant: { ...(existingAgentGrant.providerTenant ?? {}), github: githubPatTenant },
-                  status: "active",
-                  revokedAt: null,
-                  revokedByAgentId: null,
-                  revokedByUserId: null,
-                  updatedAt: new Date(),
-                })
-                .where(eq(connectionGrants.id, existingAgentGrant.id))
-                .returning()
-            : await db
-                .insert(connectionGrants)
-                .values({
-                  companyId,
-                  connectionId: connectionRow.id,
-                  kind: "agent",
-                  subjectAgentId: dedicatedAgentId,
-                  credentialSecretRefs,
-                  providerTenant: { github: githubPatTenant },
-                  status: "active",
-                  isDefault: false,
-                  createdByUserId: actor?.actorType === "user" ? (actor.actorId ?? null) : null,
-                })
-                .returning();
-          // On a reconnect, a later setup failure restores this grant (or
-          // removes it if it is new), as it does for a personal grant: the
-          // failure path deletes the replacement secret it would point at.
-          if (revivedConnectionPrevious && changedAgentGrant)
-            revivedGrantMutation = { previous: existingAgentGrant ?? null, current: changedAgentGrant };
-        } else if (createsAgentGrantAtConnect) {
-          // Without sign-in, the agent's grant is written here, carrying the
-          // API key when the method has one. The grant alone gives no tools:
-          // the agent still needs an install of the active connection.
+        // Without sign-in (including a GitHub personal access token, which has
+        // no OAuth callback), the agent's grant is written here through
+        // upsertConnectAgentGrant so connection locking, single-agent checks,
+        // reauthorizeAgentGrant delegation clearing, audit logging, and
+        // revivedGrantMutation rollback all apply uniformly.
+        if ((githubPatTenant && credentialSecretRefs.length > 0) || createsAgentGrantAtConnect) {
           const mutation = await agentGrants.upsertConnectAgentGrant({
             companyId,
             connectionId: connectionRow.id,
             subjectAgentId: dedicatedAgentId,
             credentialSecretRefs,
+            providerTenant: githubPatTenant ? { github: githubPatTenant } : undefined,
+            externalId: githubPatTenant?.userId ?? null,
             actor,
           });
           if (revivedConnectionPrevious) revivedGrantMutation = mutation;

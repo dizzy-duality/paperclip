@@ -1,9 +1,8 @@
 import { and, asc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
 import { agents, companies, heartbeatRuns, type Db } from "@paperclipai/db";
-import { isWithinActiveHours } from "@paperclipai/shared";
+import { isWithinActiveHours, parseActiveHours } from "@paperclipai/shared";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "./instance-settings.js";
-import { maxConcurrentRunsSql, parseHeartbeatPolicy } from "./heartbeat/timer-policy.js";
-import { isOperatorRequestedRun } from "./heartbeat/retries.js";
+import { isOperatorRequestedRun, maxConcurrentRunsSql } from "./heartbeat/timer-policy.js";
 
 export const QUEUED_RUN_REDRIVE_AFTER_MS = 60_000;
 export const QUEUED_RUN_REDRIVE_MAX_INTERVAL_MS = 15 * 60_000;
@@ -40,9 +39,11 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
     createdAt: heartbeatRuns.createdAt,
     cursorAt: sql<string>`to_char(${heartbeatRuns.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
     invocationSource: heartbeatRuns.invocationSource,
-    contextSnapshot: heartbeatRuns.contextSnapshot,
     scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
-    agentRuntimeConfig: agents.runtimeConfig,
+    holdResumedRunId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'holdResumedRunId'`,
+    retryNowRunId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'retryNowRunId'`,
+    retryNowRequestedAt: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'retryNowRequestedAt'`,
+    activeHours: sql<unknown>`${agents.runtimeConfig}->'heartbeat'->'activeHours'`,
   }).from(heartbeatRuns)
     .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
     .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
@@ -73,17 +74,23 @@ async function listUndispatchedQueuedRunPage(db: Db, companyId: string | undefin
 function isHeldOutsideActiveHours(row: {
   runId: string;
   invocationSource: string;
-  contextSnapshot: unknown;
   scheduledRetryAt: Date | null;
-  agentRuntimeConfig: unknown;
+  holdResumedRunId: string | null;
+  retryNowRunId: string | null;
+  retryNowRequestedAt: string | null;
+  activeHours: unknown;
 }, now: Date): boolean {
-  const { activeHours } = parseHeartbeatPolicy({ runtimeConfig: row.agentRuntimeConfig } as typeof agents.$inferSelect);
+  const activeHours = parseActiveHours(row.activeHours);
   if (!activeHours || isWithinActiveHours(activeHours, now)) return false;
   return !isOperatorRequestedRun({
     id: row.runId,
     invocationSource: row.invocationSource,
-    contextSnapshot: row.contextSnapshot as Record<string, unknown> | null,
     scheduledRetryAt: row.scheduledRetryAt,
+    contextSnapshot: {
+      holdResumedRunId: row.holdResumedRunId,
+      retryNowRunId: row.retryNowRunId,
+      retryNowRequestedAt: row.retryNowRequestedAt,
+    },
   });
 }
 

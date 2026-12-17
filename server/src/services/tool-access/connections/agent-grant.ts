@@ -56,7 +56,7 @@ export async function reauthorizeAgentGrant(
     .where(and(eq(connectionGrants.companyId, grant.companyId), eq(connectionGrants.id, grant.id)))
     .for("update");
   if (!current) return {};
-  const previousExternalId = current.providerTenant?.externalId ?? null;
+  const previousExternalId = current.providerTenant?.externalId ?? current.providerTenant?.github?.userId ?? null;
   const accountChanged = Boolean(next.externalId && previousExternalId && next.externalId !== previousExternalId);
   const authorizerChanged = Boolean(next.authorizingUserId && next.authorizingUserId !== current.createdByUserId);
   if (accountChanged || authorizerChanged) {
@@ -90,6 +90,8 @@ export function createAgentGrantStore(db: Db) {
     connectionId: string;
     subjectAgentId: string;
     credentialSecretRefs: CreateToolConnection["credentialSecretRefs"];
+    providerTenant?: ConnectionGrant["providerTenant"];
+    externalId?: string | null;
     actor?: ActorInfo;
   }): Promise<{ previous: ConnectionGrant | null; current: ConnectionGrant }> {
     return db.transaction(async (tx) => {
@@ -117,7 +119,10 @@ export function createAgentGrantStore(db: Db) {
       }
       const previous = grants.find((grant) => grant.subjectAgentId === input.subjectAgentId) ?? null;
       const authorizer = previous
-        ? await reauthorizeAgentGrant(tx, previous, { authorizingUserId: connectionActorUserId(input.actor) })
+        ? await reauthorizeAgentGrant(tx, previous, {
+            authorizingUserId: connectionActorUserId(input.actor),
+            externalId: input.externalId ?? null,
+          })
         : {};
       const [current] = previous
         ? await tx
@@ -125,6 +130,9 @@ export function createAgentGrantStore(db: Db) {
             .set({
               ...authorizer,
               credentialSecretRefs: input.credentialSecretRefs,
+              ...(input.providerTenant
+                ? { providerTenant: { ...(previous.providerTenant ?? {}), ...input.providerTenant } }
+                : {}),
               status: "active",
               revokedAt: null,
               revokedByAgentId: null,
@@ -141,6 +149,7 @@ export function createAgentGrantStore(db: Db) {
               kind: "agent",
               subjectAgentId: input.subjectAgentId,
               credentialSecretRefs: input.credentialSecretRefs,
+              ...(input.providerTenant ? { providerTenant: input.providerTenant } : {}),
               status: "active",
               isDefault: false,
               createdByAgentId: input.actor?.actorType === "agent" ? (input.actor.actorId ?? null) : null,

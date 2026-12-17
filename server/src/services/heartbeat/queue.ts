@@ -12,7 +12,7 @@ import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, recheckQueuedRunInteractions, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
-import { createHeartbeatTimerPolicy } from "./timer-policy.js";
+import { createHeartbeatTimerPolicy, isOperatorRequestedRun } from "./timer-policy.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
@@ -38,7 +38,7 @@ import { assertTaskRetryConversationAllowed, readTaskRetryIntent, readTaskRetryB
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { withExternalAdmissionGuard, assertNoExternalOverlap } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
-import { isOperatorRequestedRun, normalizeAgentNameKey } from "./retries.js";
+import { normalizeAgentNameKey } from "./retries.js";
 import { publishActiveDotComment } from "../dot-assignment-follow-up.js";
 import { publishActiveMuseComment } from "../muse-assignment-follow-up.js";
 import {
@@ -208,7 +208,7 @@ import {
   type AgentOrgRow,
 } from "../agent-invokability.js";
 import { supportsUnscopedHeartbeat, supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
-import { ISSUE_BLOCKER_STALLED_WAKE_REASON, isUuidLike, isWithinActiveHours, nextActiveHoursOpening } from "@paperclipai/shared";
+import { ISSUE_BLOCKER_STALLED_WAKE_REASON, isUuidLike, isWithinActiveHours, nextActiveHoursOpening, parseActiveHours } from "@paperclipai/shared";
 import { retryChatControlAdmission } from "../chat-control-admission-retry.js";
 
 import type { HeartbeatServiceOptions } from "../heartbeat.js";
@@ -2612,13 +2612,26 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .select({
         id: heartbeatRuns.id,
         invocationSource: heartbeatRuns.invocationSource,
-        contextSnapshot: heartbeatRuns.contextSnapshot,
         scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
+        holdResumedRunId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'holdResumedRunId'`,
+        retryNowRunId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'retryNowRunId'`,
+        retryNowRequestedAt: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'retryNowRequestedAt'`,
       })
       .from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "queued")))
       .orderBy(asc(heartbeatRuns.createdAt));
-    return queued.filter((run) => !isOperatorRequestedRun(run));
+    return queued.filter((run) =>
+      !isOperatorRequestedRun({
+        id: run.id,
+        invocationSource: run.invocationSource,
+        scheduledRetryAt: run.scheduledRetryAt,
+        contextSnapshot: {
+          holdResumedRunId: run.holdResumedRunId,
+          retryNowRunId: run.retryNowRunId,
+          retryNowRequestedAt: run.retryNowRequestedAt,
+        },
+      }),
+    );
   }
 
   async function getAgentRunHold(agentId: string) {
@@ -2639,9 +2652,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   async function nextHeldQueuedRunAt(): Promise<{ nextAt: number | null; companyIds: string[] }> {
     const cutoff = await getWorktreeExecutionCutoff();
     const rows = await db
-      .selectDistinct({ agentId: heartbeatRuns.agentId, companyId: heartbeatRuns.companyId })
+      .selectDistinct({
+        agentId: heartbeatRuns.agentId,
+        companyId: heartbeatRuns.companyId,
+        activeHours: sql<unknown>`${agents.runtimeConfig}->'heartbeat'->'activeHours'`,
+      })
       .from(heartbeatRuns)
       .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
+      .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
       .where(and(
         eq(heartbeatRuns.status, "queued"),
         eq(companies.status, "active"),
@@ -2650,14 +2668,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     let nextAt: number | null = null;
     const companyIds = new Set<string>();
     const now = new Date();
-    for (const { agentId, companyId } of rows) {
+    for (const { agentId, companyId, activeHours: rawActiveHours } of rows) {
+      const activeHours = parseActiveHours(rawActiveHours);
+      if (!activeHours && reportedHeldRunIds.size === 0) continue;
       const heldRuns = await listHeldQueuedRuns(agentId);
       if (heldRuns.length === 0) continue;
-      const agent = await getAgent(agentId);
-      if (!agent) continue;
-      const policy = parseHeartbeatPolicy(agent);
-      const hold = readAgentRunHold(policy, now);
-      if (!hold) {
+      const outsideActiveHours = activeHours !== null && !isWithinActiveHours(activeHours, now);
+      if (!outsideActiveHours) {
         // The hold ended but runs it held are still queued: they are due now.
         // Each such run earns one pass, so one that stays queued for another
         // reason does not keep the lane looping.
@@ -2674,7 +2691,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }
         continue;
       }
-      const endsAt = policy.activeHours ? nextActiveHoursOpening(policy.activeHours, now)?.getTime() ?? null : null;
+      const endsAt = nextActiveHoursOpening(activeHours, now)?.getTime() ?? null;
       if (endsAt !== null) {
         if (nextAt === null || endsAt < nextAt) {
           nextAt = endsAt;
@@ -2703,17 +2720,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   // "Resume now": start the oldest held run as if an operator asked for it.
   async function resumeHeldRun(agentId: string) {
+    const agent = await getAgent(agentId);
+    if (!agent || !readAgentRunHold(parseHeartbeatPolicy(agent))) {
+      return { outcome: "no_held_run" as const, runId: null };
+    }
     const [run] = await listHeldQueuedRuns(agentId);
     if (!run) return { outcome: "no_held_run" as const, runId: null };
     const now = new Date();
+    const patch = JSON.stringify({
+      holdResumedRunId: run.id,
+      holdResumedAt: now.toISOString(),
+    });
     await db
       .update(heartbeatRuns)
       .set({
-        contextSnapshot: {
-          ...parseObject(run.contextSnapshot),
-          holdResumedRunId: run.id,
-          holdResumedAt: now.toISOString(),
-        },
+        contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${patch}::jsonb`,
         updatedAt: now,
       })
       .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued")));

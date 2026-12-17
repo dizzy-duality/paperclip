@@ -36,7 +36,7 @@ describeEmbeddedPostgres("inline data images in task text", () => {
     putFile: vi.fn(async (input) => {
       stored.push(input.body);
       return {
-        provider: "local_disk",
+        provider: "local_disk" as const,
         objectKey: `${input.companyId}/${input.namespace}/${randomUUID()}`,
         contentType: input.contentType,
         byteSize: input.body.length,

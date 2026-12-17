@@ -2,6 +2,41 @@ import { agents, heartbeatRuns, costEvents, issues, type Db } from "@paperclipai
 import { AGENT_DEFAULT_MAX_CONCURRENT_RUNS, compareCents, isWithinActiveHours, nextActiveHoursOpening, parseActiveHours } from "@paperclipai/shared";
 import { and, eq, gte, lt, notInArray, sql, isNull, inArray, type SQL } from "drizzle-orm";
 import { asBoolean, asNumber, parseObject } from "../../adapters/utils.js";
+
+function readNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+/**
+ * Whether an operator asked for this run explicitly: a manual run, or a
+ * run resumed past a hold ("Retry now" / "Resume now"). Holds on automatic
+ * runs let these through.
+ */
+export function isOperatorRequestedRun(
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "invocationSource" | "contextSnapshot" | "scheduledRetryAt">,
+) {
+  return run.invocationSource === "on_demand" || isOperatorResumedRun(run);
+}
+
+/**
+ * A run the board resumed past a hold: "Resume now" (holdResumedRunId names
+ * the run itself) or a scheduled retry promoted with "Retry now"
+ * (retryNowRunId names the run itself, or retryNowRequestedAt matches
+ * scheduledRetryAt). Later retries that copy the context snapshot have a
+ * different run ID and scheduledRetryAt, so they do not inherit the bypass.
+ */
+export function isOperatorResumedRun(
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "contextSnapshot" | "scheduledRetryAt">,
+) {
+  const context = parseObject(run.contextSnapshot);
+  if (context.holdResumedRunId === run.id || context.retryNowRunId === run.id) return true;
+  const retryNowRequestedAt = readNonEmptyString(context.retryNowRequestedAt);
+  return (
+    retryNowRequestedAt !== null &&
+    run.scheduledRetryAt !== null &&
+    new Date(retryNowRequestedAt).getTime() === run.scheduledRetryAt.getTime()
+  );
+}
 import { isHeartbeatWakeOnDemandEnabled } from "../heartbeat-policy.js";
 import { nonIdleSlackIssueCondition } from "../slack-conversation-state.js";
 

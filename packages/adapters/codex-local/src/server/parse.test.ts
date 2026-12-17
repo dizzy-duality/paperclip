@@ -323,6 +323,17 @@ describe("isCodexTransientUpstreamError", () => {
     expect(extractCodexRetryNotBefore({ stdout: failed.join("\n") }, now)?.getTime()).toBe(
       new Date(2026, 9, 8, 8, 29, 0, 0).getTime(),
     );
+
+    // When stdout was truncated at the 4MB tail cap, the leading line may be a
+    // mid-JSON fragment from an earlier command_execution output containing the
+    // quota phrase while later lines are normal JSONL events.
+    const truncatedTail = [
+      `...truncated command output: ${limit}"}}`,
+      JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "All good" } }),
+      JSON.stringify({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 5 } }),
+    ];
+    expect(isCodexProviderQuotaError({ stdout: truncatedTail.join("\n") })).toBe(false);
+    expect(extractCodexRetryNotBefore({ stdout: truncatedTail.join("\n") }, now)).toBeNull();
   });
 
   it("rolls a past subscription reset clock to the next local day", () => {

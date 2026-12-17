@@ -356,39 +356,6 @@ function readTransientRetryNotBeforeFromRun(
   return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
-/**
- * Whether an operator asked for this run explicitly: a manual run, or a
- * run resumed past a hold ("Retry now" / "Resume now"). Holds on automatic
- * runs let these through. Retry now sets scheduledRetryAt to the request time;
- * later retries copy the context snapshot, so a stale retryNowRequestedAt no
- * longer matches their own scheduledRetryAt.
- */
-export function isOperatorRequestedRun(
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "invocationSource" | "contextSnapshot" | "scheduledRetryAt">,
-) {
-  return run.invocationSource === "on_demand" || isOperatorResumedRun(run);
-}
-
-/**
- * A run the board resumed past a hold: "Resume now" (holdResumedRunId names
- * the run itself) or a scheduled retry promoted with "Retry now".
- */
-export function isOperatorResumedRun(
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "contextSnapshot" | "scheduledRetryAt">,
-) {
-  // "Resume now" names the run itself, so a retry that copies this context
-  // snapshot does not inherit the bypass.
-  if (parseObject(run.contextSnapshot).holdResumedRunId === run.id) return true;
-  const retryNowRequestedAt = readNonEmptyString(
-    parseObject(run.contextSnapshot).retryNowRequestedAt,
-  );
-  return (
-    retryNowRequestedAt !== null &&
-    run.scheduledRetryAt !== null &&
-    new Date(retryNowRequestedAt).getTime() === run.scheduledRetryAt.getTime()
-  );
-}
-
 export function readTransientRecoveryContractFromRun(
   run: Pick<typeof heartbeatRuns.$inferSelect, "errorCode" | "resultJson">,
 ) {
@@ -2106,6 +2073,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const contextSnapshot = {
       ...parseObject(scheduled.run.contextSnapshot),
       scheduledRetryAt: now.toISOString(),
+      retryNowRunId: scheduled.run.id,
       retryNowRequestedAt: now.toISOString(),
       retryNowRequestedByActorType: input.actor?.actorType ?? null,
       retryNowRequestedByActorId: input.actor?.actorId ?? null,

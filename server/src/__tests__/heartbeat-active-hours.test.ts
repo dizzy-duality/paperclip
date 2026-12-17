@@ -4,9 +4,12 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
   agentWakeupRequests,
+  authUsers,
   companies,
+  companyMemberships,
   createDb,
   heartbeatRuns,
+  issues,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -85,6 +88,31 @@ describeEmbeddedPostgres("agent active hours", () => {
       requireBoardApprovalForNewAgents: false,
       defaultResponsibleUserId: "board-user",
     });
+    const now = new Date();
+    await db.insert(authUsers).values({
+      id: "board-user",
+      name: "Board User",
+      email: "board-user@example.test",
+      emailVerified: true,
+      createdAt: now,
+      updatedAt: now,
+    }).onConflictDoNothing();
+    await db.insert(companyMemberships).values([
+      {
+        companyId,
+        principalType: "user",
+        principalId: "board-user",
+        status: "active",
+        membershipRole: "owner",
+      },
+      {
+        companyId,
+        principalType: "agent",
+        principalId: agentId,
+        status: "active",
+        membershipRole: "member",
+      },
+    ]);
     await db.insert(agents).values({
       id: agentId,
       companyId,
@@ -209,5 +237,90 @@ describeEmbeddedPostgres("agent active hours", () => {
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
     expect(resumed).toEqual({ outcome: "started", runId });
     expect(executedRunIds).toContain(runId);
+
+    // Clicking Resume now when no hold is active is a safe no-op even if a queued run exists.
+    await db.update(agents).set({
+      runtimeConfig: { heartbeat: { enabled: true, intervalSec: 3600, wakeOnDemand: true, activeHours: windowAroundNow(true) } },
+    }).where(eq(agents.id, ids.agentId));
+    await insertQueuedRun(ids);
+    expect(await heartbeat.resumeHeldRun(ids.agentId)).toEqual({ outcome: "no_held_run", runId: null });
+  });
+
+  it("lets Retry now bypass an active-hours hold even when scheduledRetryAt was moved", async () => {
+    const ids = await insertAgent(windowAroundNow(false));
+    const issueId = randomUUID();
+    const parentRunId = randomUUID();
+    const retryRunId = randomUUID();
+    const wakeupRequestId = randomUUID();
+    const scheduledAt = new Date(Date.now() + HOUR_MS);
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: ids.companyId,
+      title: "Retry during off hours",
+      status: "in_progress",
+      assigneeAgentId: ids.agentId,
+      issueNumber: 1,
+      identifier: "HRS-1",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: parentRunId,
+      ...ids,
+      issueId,
+      scopeKind: "issue",
+      invocationSource: "assignment",
+      triggerDetail: "system",
+      status: "failed",
+      contextSnapshot: { issueId },
+      responsibleUserId: "board-user",
+    });
+    await db.insert(agentWakeupRequests).values({
+      id: wakeupRequestId,
+      ...ids,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "bounded_transient_retry",
+      status: "queued",
+      runId: retryRunId,
+      requestedByActorType: "system",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: retryRunId,
+      ...ids,
+      issueId,
+      scopeKind: "issue",
+      retryOfRunId: parentRunId,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      status: "scheduled_retry",
+      wakeupRequestId,
+      scheduledRetryAt: scheduledAt,
+      scheduledRetryAttempt: 1,
+      scheduledRetryReason: "transient_failure",
+      contextSnapshot: { issueId, wakeReason: "bounded_transient_retry", retryReason: "transient_failure" },
+      responsibleUserId: "board-user",
+    });
+    await db.update(issues).set({ executionRunId: retryRunId }).where(eq(issues.id, issueId));
+
+    const heartbeat = heartbeatService(db);
+    const result = await heartbeat.retryScheduledRetryNow({
+      issueId,
+      actor: { actorType: "user", actorId: "board-user" },
+    });
+    expect(result.outcome).toBe("promoted");
+    // Simulate a brief park that moves scheduledRetryAt after Retry now was clicked;
+    // retryNowRunId still identifies this exact run as operator-resumed.
+    await db
+      .update(heartbeatRuns)
+      .set({ scheduledRetryAt: new Date(Date.now() + 5_000) })
+      .where(eq(heartbeatRuns.id, retryRunId));
+    await heartbeat.resumeQueuedRuns();
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    expect(executedRunIds).toContain(retryRunId);
+
+    const [after] = await db
+      .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, retryRunId));
+    expect((after?.contextSnapshot as Record<string, unknown>)?.retryNowRunId).toBe(retryRunId);
   });
 });

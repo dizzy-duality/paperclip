@@ -17296,6 +17296,35 @@ describeEmbeddedPostgres("tool access service", () => {
       const [secret] = await db.select().from(companySecrets).where(eq(companySecrets.id, before!.credentialSecretRefs[0]!.secretId));
       expect(secret.deletedAt).toBeNull();
     });
+
+    it("clears stale delegations and updates createdByUserId when reconnected by another authorizer", async () => {
+      const { company, service, input, first, grantOf } = await connectPat("agent");
+      const before = await grantOf();
+      expect(before).toBeTruthy();
+      expect(before!.createdByUserId).toBe("local-board");
+      const delegateAgent = await createAgent(db, company.id);
+      await db.insert(connectionGrantDelegations).values({
+        companyId: company.id,
+        grantId: before!.id,
+        agentId: delegateAgent.id,
+        createdByUserId: "local-board",
+      });
+
+      const bobActor = { actorType: "user" as const, actorId: "bob", actorSource: "local_implicit" as const };
+      await service.connectGalleryApp(company.id, {
+        ...input,
+        reconnectConnectionId: first.connectionId,
+        credentialValues: { "credentials.authorization": "pat-fixture-two" },
+      }, bobActor);
+
+      const after = await grantOf();
+      expect(after?.createdByUserId).toBe("bob");
+      const remaining = await db
+        .select()
+        .from(connectionGrantDelegations)
+        .where(eq(connectionGrantDelegations.grantId, before!.id));
+      expect(remaining).toHaveLength(0);
+    });
   });
 
   it("checks a GitHub PAT's account and repository access through /user/repos", async () => {

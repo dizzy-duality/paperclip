@@ -5499,7 +5499,8 @@ rl.on("line", (line) => {
       try {
         await reading.promise;
         if (scenario.includes("peer reset")) bodyController.error(scenario === "primitive peer reset" ? "peer reset" : failure);
-        else await vi.advanceTimersByTimeAsync(scenario === "slow success" ? 12_000 : scenario === "explicit deadline" ? 1500 : 30_000);
+        else vi.advanceTimersByTime(scenario === "slow success" ? 12_000 : scenario === "explicit deadline" ? 1500 : 60_000);
+        vi.useRealTimers();
         if (scenario === "slow success") {
           expect(signal.aborted).toBe(false);
           bodyController.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ jsonrpc: "2.0", id: requestId, result: { content: [{ type: "text", text: "completed after twelve seconds" }] } })}\n\n`));
@@ -5518,7 +5519,7 @@ rl.on("line", (line) => {
           expect(stored.healthStatus).toBe("ok");
           expect(event.metadata).toMatchObject({ execution: {
             failureKind: timeout ? "invocation_timeout" : "transport_failure",
-            deadline: { timeoutMs: scenario === "explicit deadline" ? 1500 : 30_000, aborted: timeout },
+            deadline: { timeoutMs: scenario === "explicit deadline" ? 1500 : 60_000, aborted: timeout },
             error: scenario === "primitive peer reset"
               ? { name: null, message: "peer reset", code: null, cause: null }
               : { name: "Error", message: "aborted", code: "ECONNRESET", cause: { name: "Error", code: "ECONNRESET" } },

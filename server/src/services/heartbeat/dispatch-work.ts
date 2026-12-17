@@ -69,26 +69,28 @@ export function registerRunDispatchWork(
       }
     },
     next: async () => {
-      if (!owner.listUndispatchedQueuedRuns) return null;
-      const list = owner.listUndispatchedQueuedRuns;
-      const refreshed = dispatched;
-      dispatched = new Set();
-      const keep = () => {
-        if (refreshed === "all" || dispatched === "all") dispatched = "all";
-        else for (const companyId of refreshed) dispatched.add(companyId);
-      };
-      let plan: QueuedRunRedrivePlan;
-      try {
-        if (await owner.schedulingSuppressed()) { keep(); return null; }
-        const runs = refreshed === "all" ? await list()
-          : (await Promise.all([...refreshed].map(companyId => list({ companyId })))).flat();
-        plan = redrive.refresh(refreshed, runs);
-      } catch (error) {
-        keep();
-        throw error;
+      if (!owner.listUndispatchedQueuedRuns && !owner.nextHeldQueuedRunAt) return null;
+      if (await owner.schedulingSuppressed()) return null;
+      let plan: QueuedRunRedrivePlan = { companyIds: [], nextAt: null };
+      if (owner.listUndispatchedQueuedRuns) {
+        const list = owner.listUndispatchedQueuedRuns;
+        const refreshed = dispatched;
+        dispatched = new Set();
+        const keep = () => {
+          if (refreshed === "all" || dispatched === "all") dispatched = "all";
+          else for (const companyId of refreshed) dispatched.add(companyId);
+        };
+        try {
+          const runs = refreshed === "all" ? await list()
+            : (await Promise.all([...refreshed].map(companyId => list({ companyId })))).flat();
+          plan = redrive.refresh(refreshed, runs);
+        } catch (error) {
+          keep();
+          throw error;
+        }
+        for (const companyId of plan.companyIds) scopes.add(JSON.stringify({ companyId }));
       }
-      for (const companyId of plan.companyIds) scopes.add(JSON.stringify({ companyId }));
-      const wakeAt = nextAutomaticRunWakeAt();
+      const wakeAt = owner.listUndispatchedQueuedRuns ? nextAutomaticRunWakeAt() : null;
       const held = owner.nextHeldQueuedRunAt ? await owner.nextHeldQueuedRunAt() : null;
       heldWake = held && held.nextAt !== null && held.companyIds.length > 0
         ? { at: held.nextAt, companyIds: held.companyIds }

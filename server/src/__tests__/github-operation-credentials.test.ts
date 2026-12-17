@@ -29,7 +29,6 @@ import {
   toolProfileBindings,
   toolProfiles,
   userSecretDefinitions,
-  connectionGrantDelegations,
 } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import {
