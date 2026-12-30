@@ -15817,6 +15817,63 @@ describeEmbeddedPostgres("tool access service", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it.each(["organization", "user"] as const)("reconnecting clears an abandoned refresh lease on the %s grant", async (kind) => {
+    vi.stubEnv("PAPERCLIP_TOOL_OAUTH_SLACK_CLIENT_ID", "slack-client-id");
+    vi.stubEnv("PAPERCLIP_TOOL_OAUTH_SLACK_CLIENT_SECRET", "slack-client-secret");
+    const company = await createCompany(db);
+    await grantBoardUser(db, company.id, "board", ["tools:use", "tools:manage_connections"]);
+    const service = createTestToolAccessService(db);
+    const actor = { actorType: "user" as const, actorId: "board" };
+    const { connectionId } = await service.connectGalleryApp(company.id, {
+      galleryKey: "slack", name: `Slack abandoned ${kind} lease`, grantKind: kind,
+    }, actor);
+    const grantTypes: Array<string | null> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const href = String(url);
+      if (href === "https://slack.com/api/oauth.v2.user.access") {
+        grantTypes.push((init?.body as URLSearchParams).get("grant_type"));
+        return mcpHttpResponse(oauthToken(`access-${grantTypes.length}`, `refresh-${grantTypes.length}`));
+      }
+      if (href === "https://mcp.slack.com/mcp") return mcpHttpResponse(catalogResponse([]));
+      throw new Error(`unexpected fetch ${href}`);
+    });
+    const signIn = async () => {
+      const start = await service.startOAuth(company.id, connectionId, {
+        redirectUri: "http://paperclip.test/api/tools/oauth/callback",
+        actor,
+        ...(kind === "user" ? { subjectUserId: "board" } : {}),
+      });
+      return service.completeOAuthCallback(oauthCallbackInput(new URL(start.authorizationUrl).searchParams.get("state")!));
+    };
+    const readGrant = async () => (await db.select().from(connectionGrants).where(and(
+      eq(connectionGrants.connectionId, connectionId), eq(connectionGrants.kind, kind),
+    )))[0]!;
+
+    await signIn();
+    const connected = await readGrant();
+    // The server stopped in the middle of a refresh: the token has expired and
+    // nobody released the lease.
+    await db.update(connectionGrants).set({
+      providerTenant: {
+        ...connected.providerTenant,
+        oauth: {
+          ...connected.providerTenant?.oauth,
+          accessTokenExpiresAt: "2000-01-01T00:00:00.000Z",
+          refreshLease: { id: "abandoned-refresh", expiresAt: "2000-01-01T00:00:00.000Z" },
+        },
+      },
+    }).where(eq(connectionGrants.id, connected.id));
+    await expect(service.checkHealth(connectionId, actor)).rejects.toMatchObject({
+      details: expect.objectContaining({ code: "oauth_refresh_outcome_unknown" }),
+    });
+
+    await expect(signIn()).resolves.toMatchObject({ connection: { status: "active", healthStatus: "ok" } });
+    const reconnected = await readGrant();
+    expect(reconnected.providerTenant?.oauth?.refreshLease).toBeUndefined();
+    // The new access token is used as issued, not refreshed because of the old expiry.
+    expect(grantTypes).toEqual(["authorization_code", "authorization_code"]);
+  });
+
   it("sends a deployment OAuth client for a gallery app only to the token endpoint its definition pins", async () => {
     vi.stubEnv("PAPERCLIP_TOOL_OAUTH_SLACK_CLIENT_ID", "slack-deployment-id");
     vi.stubEnv("PAPERCLIP_TOOL_OAUTH_SLACK_CLIENT_SECRET", "slack-deployment-secret");
