@@ -4,6 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { connectionGrants, toolConnections } from "@paperclipai/db";
 import { RAILWAY_SSH_SECRET_PATH } from "../../railway-ssh.js";
 import { isRailwayConnection } from "../../railway.js";
+import { withoutOAuthGrantRefreshLease } from "../oauth/refresh-leases.js";
 
 export function createOrganizationGrantStore(db: Db) {
   async function ensureDefaultOrganizationGrant(
@@ -37,7 +38,11 @@ export function createOrganizationGrantStore(db: Db) {
         ? {
             ...(current ?? {}),
             oauth: {
-              ...(current?.oauth ?? {}),
+              // The sign-in that just completed replaced this grant's tokens. A lease left by
+              // an interrupted refresh guarded the old refresh token, and the old expiry would
+              // send the new token straight back into that lease, so neither may survive it.
+              ...withoutOAuthGrantRefreshLease(current?.oauth ?? {}),
+              accessTokenExpiresAt: undefined,
               scopes: oauthProvenance.scopes,
               scopeSource: oauthProvenance.scopeSource,
               unrequestedScopes: oauthProvenance.unrequestedScopes,
